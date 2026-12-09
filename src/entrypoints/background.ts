@@ -1,76 +1,75 @@
-type LookupResult = {
-  doi: string;
-  found: boolean;
-  url: string | null;
-  source: string;
-};
+import { lookupPaper } from '@/lib/api';
+import { clearTabState, getTabState, setTabState } from '@/lib/tab-state';
+import type { PaperDetectedMessage, PaperIds, RetryLookupMessage, TabState } from '@/lib/types';
 
-const API_BASE = 'http://127.0.0.1:8787';
+const COLORS = { loading: '#8a8f98', found: '#1e9e5a', notFound: '#c0392b', error: '#e08e0b' };
+
+async function setBadge(tabId: number, text: string, color: string) {
+  await Promise.all([
+    browser.action.setBadgeText({ text, tabId }),
+    browser.action.setBadgeBackgroundColor({ color, tabId }),
+  ]).catch(() => {
+    // La pestaña pudo cerrarse mientras tanto.
+  });
+}
+
+function sameIds(a: PaperIds, b: PaperIds) {
+  return a.doi === b.doi && a.arxivId === b.arxivId;
+}
+
+/** Evita que una respuesta lenta pise el estado de una página nueva en la misma pestaña. */
+async function stillCurrent(tabId: number, ids: PaperIds) {
+  const current = await getTabState(tabId);
+  return current?.status === 'loading' && sameIds(current.ids, ids);
+}
+
+async function handlePaper(tabId: number, ids: PaperIds) {
+  await setTabState(tabId, { status: 'loading', ids });
+  await setBadge(tabId, '…', COLORS.loading);
+
+  let next: TabState;
+  try {
+    const response = await lookupPaper(ids);
+    next = { status: 'done', ids, response };
+  } catch (err) {
+    console.error('[paper-finder] Error consultando el backend:', err);
+    next = { status: 'error', ids, message: err instanceof Error ? err.message : String(err) };
+  }
+
+  if (!(await stillCurrent(tabId, ids))) return;
+  await setTabState(tabId, next);
+
+  if (next.status === 'error') {
+    await setBadge(tabId, '!', COLORS.error);
+  } else if (next.response.found) {
+    const n = next.response.versions.length;
+    await setBadge(tabId, n > 9 ? '9+' : String(n), COLORS.found);
+  } else {
+    await setBadge(tabId, '✕', COLORS.notFound);
+  }
+}
 
 export default defineBackground(() => {
-  const resultByTab = new Map<number, LookupResult | null>();
-
-  browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    if (message?.type === 'ARXIV_DETECTED') {
-      if (!sender.tab?.id) return;
-      const tabId = sender.tab.id;
-
-      const result: LookupResult = {
-        doi: message.arxivId,
-        found: true,
-        url: `https://arxiv.org/pdf/${message.arxivId}.pdf`,
-        source: 'arxiv',
-      };
-
-      resultByTab.set(tabId, result);
-      browser.action.setBadgeText({ text: '✓', tabId });
-      browser.action.setBadgeBackgroundColor({ color: '#2ecc71', tabId });
-      return;
+  browser.runtime.onMessage.addListener((message: unknown, sender) => {
+    const msg = message as PaperDetectedMessage | RetryLookupMessage | undefined;
+    if (msg?.type === 'PAPER_DETECTED' && sender.tab?.id !== undefined) {
+      void handlePaper(sender.tab.id, msg.ids);
+    } else if (msg?.type === 'RETRY_LOOKUP') {
+      // Desde el popup: reintenta con los mismos identificadores.
+      void handlePaper(msg.tabId, msg.ids);
     }
+  });
 
-    if (message?.type === 'DOI_DETECTED') {
-      if (!sender.tab?.id) return;
-      const tabId = sender.tab.id;
-
-      if (!message.doi) {
-        resultByTab.set(tabId, null);
-        browser.action.setBadgeText({ text: '', tabId });
-        return;
-      }
-
-      browser.action.setBadgeText({ text: '…', tabId });
-      browser.action.setBadgeBackgroundColor({ color: '#999999', tabId });
-
-      fetch(`${API_BASE}/lookup?doi=${encodeURIComponent(message.doi)}`)
-        .then((res) => res.json())
-        .then((data: LookupResult) => {
-          resultByTab.set(tabId, data);
-
-          if (data.found) {
-            browser.action.setBadgeText({ text: '✓', tabId });
-            browser.action.setBadgeBackgroundColor({ color: '#2ecc71', tabId });
-          } else {
-            browser.action.setBadgeText({ text: '✕', tabId });
-            browser.action.setBadgeBackgroundColor({ color: '#e74c3c', tabId });
-          }
-        })
-        .catch((err) => {
-          console.error('[paper-finder] Error consultando el backend:', err);
-          browser.action.setBadgeText({ text: '!', tabId });
-          browser.action.setBadgeBackgroundColor({ color: '#f39c12', tabId });
-        });
-
-      return;
-    }
-
-    if (message?.type === 'GET_DOI_FOR_TAB') {
-      const result = resultByTab.get(message.tabId) ?? null;
-      sendResponse({ result });
-      return true;
+  // Al navegar, se borra el resultado anterior; si la nueva página es un paper,
+  // el content script lo volverá a detectar.
+  browser.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (changeInfo.status === 'loading' && changeInfo.url) {
+      void clearTabState(tabId);
+      void setBadge(tabId, '', COLORS.loading);
     }
   });
 
   browser.tabs.onRemoved.addListener((tabId) => {
-    resultByTab.delete(tabId);
+    void clearTabState(tabId);
   });
 });
