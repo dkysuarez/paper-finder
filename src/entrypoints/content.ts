@@ -1,58 +1,23 @@
+import { detectPaperIds } from '@/lib/ids';
+import type { PaperDetectedMessage } from '@/lib/types';
+
 export default defineContentScript({
+  // Hace falta en todas las páginas porque los papers viven en miles de dominios,
+  // pero el script es mínimo: solo lee <meta> y la URL, y no envía nada si no hay paper.
   matches: ['<all_urls>'],
+  runAt: 'document_idle',
   main() {
-    const arxivId = detectArxivId();
+    const metas = Array.from(document.querySelectorAll<HTMLMetaElement>('meta[name], meta[property]')).map((m) => ({
+      name: m.getAttribute('name') ?? m.getAttribute('property') ?? '',
+      content: m.content ?? '',
+    }));
 
-    if (arxivId) {
-      console.log('[paper-finder] arXiv ID detectado:', arxivId);
-      browser.runtime.sendMessage({
-        type: 'ARXIV_DETECTED',
-        arxivId: arxivId,
-      });
-      return;
-    }
+    const ids = detectPaperIds(metas, window.location.href);
+    if (!ids.doi && !ids.arxivId) return;
 
-    const doi = detectDoi();
-
-    if (doi) {
-      console.log('[paper-finder] DOI detectado:', doi);
-    } else {
-      console.log('[paper-finder] No se detectó DOI ni arXiv ID en esta página.');
-    }
-
-    browser.runtime.sendMessage({
-      type: 'DOI_DETECTED',
-      doi: doi,
+    const message: PaperDetectedMessage = { type: 'PAPER_DETECTED', ids };
+    browser.runtime.sendMessage(message).catch(() => {
+      // El background puede estar reiniciándose; no es grave.
     });
   },
 });
-
-function detectDoi(): string | null {
-  const metaDoi = document.querySelector('meta[name="citation_doi"]');
-  if (metaDoi) {
-    const content = metaDoi.getAttribute('content');
-    if (content) return content.trim();
-  }
-
-  const urlMatch = window.location.href.match(/10\.\d{4,9}\/[^\s&?#]+/);
-  if (urlMatch) return urlMatch[0];
-
-  return null;
-}
-
-function detectArxivId(): string | null {
-  // 1. Meta tag estándar que usa arXiv en sus propias páginas.
-  const metaArxiv = document.querySelector('meta[name="citation_arxiv_id"]');
-  if (metaArxiv) {
-    const content = metaArxiv.getAttribute('content');
-    if (content) return content.trim();
-  }
-
-  // 2. Patrón en la URL: arxiv.org/abs/2301.00001 o arxiv.org/pdf/2301.00001
-  const urlMatch = window.location.href.match(
-    /arxiv\.org\/(?:abs|pdf)\/(\d{4}\.\d{4,5})/i
-  );
-  if (urlMatch) return urlMatch[1];
-
-  return null;
-}
